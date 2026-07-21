@@ -10,8 +10,17 @@ Usage:
     python system_bridge.py --list-ports
 
 Frame: tag-value pairs separati da ';', terminato \\n
-    CU:75;CT:65;CF:3600;RU:60;RT:158;RR:320;GU:45;GT:72;GV:81;GA:163;
-    DR:1024;DW:512;DD:80;NI:2048;NO:512;BP:78;BR:165;BC:0
+    CU:75;CT:65;CF:3600;PC:40,55,30,62;RU:60;RT:158;RR:320;
+    GU:45;GT:72;GV:81;GA:163;
+    DR:1024;DW:512;DV:C60,D08,E00,F01,G00;NI:2048;NO:512;TI:45123;TO:8210;
+    BP:78;BR:165;BC:0
+
+Tag nuovi rispetto alla v1:
+    PC  carico % per-core (lista, max 16)            es. PC:40,55,30,62
+    DV  uso % per disco fisso (LETTERA+%%, max 6)     es. DV:C60,D08,E00
+    TI/TO  totale ricevuto/inviato in MB (dal boot)   es. TI:45123
+DR/DW restano l'I/O disco aggregato di sistema (KB/s). DD (uso solo C:) e' stato
+rimosso: l'uso disco ora e' in DV.
 """
 
 from __future__ import annotations
@@ -184,10 +193,14 @@ def open_serial(port: str) -> serial.Serial:
 # -- collectors -------------------------------------------------------------
 def collect_cpu() -> dict:
     pct = int(psutil.cpu_percent(interval=None))
+    # carico per-core (contatore psutil indipendente da quello aggregato sopra)
+    cores = psutil.cpu_percent(interval=None, percpu=True)
+    pc = ",".join(str(int(c)) for c in cores[:16])
     return {
         "CU": pct,
         "CT": _current_cpu_temp(),
         "CF": _current_cpu_mhz(),
+        "PC": pc,
     }
 
 
@@ -242,31 +255,43 @@ def collect_gpu() -> dict:
     return {"GU": -1, "GT": -1, "GV": -1, "GA": -1}
 
 
-_DISK_PATH = "C:\\" if os.name == "nt" else "/"
 _last_disk = None
 _last_disk_t = None
+
+
+def _collect_disk_usage() -> str:
+    """Uso% di ogni disco fisso come 'C60,D08,...' (lettera + 2 cifre, max 6 dischi)."""
+    parts = []
+    for p in psutil.disk_partitions(all=False):
+        opts = (p.opts or "").lower()
+        if "cdrom" in opts or not p.fstype:
+            continue
+        letter = p.device[0].upper() if (p.device and p.device[0].isalpha()) else "?"
+        try:
+            pct = int(psutil.disk_usage(p.mountpoint).percent)
+        except (PermissionError, OSError):
+            continue
+        parts.append(f"{letter}{min(pct, 99):02d}")
+        if len(parts) >= 6:
+            break
+    return ",".join(parts)
+
 
 def collect_disk() -> dict:
     global _last_disk, _last_disk_t
     now = time.monotonic()
     cur = psutil.disk_io_counters()
-    try:
-        usage_pct = int(psutil.disk_usage(_DISK_PATH).percent)
-    except Exception:
-        usage_pct = 0
+    dv = _collect_disk_usage()
 
-    if cur is None:
-        return {"DR": 0, "DW": 0, "DD": usage_pct}
-
-    if _last_disk is None or _last_disk_t is None:
+    if cur is None or _last_disk is None or _last_disk_t is None:
         _last_disk, _last_disk_t = cur, now
-        return {"DR": 0, "DW": 0, "DD": usage_pct}
+        return {"DR": 0, "DW": 0, "DV": dv}
 
     dt = max(now - _last_disk_t, 0.001)
     rd = max(0.0, (cur.read_bytes - _last_disk.read_bytes) / dt / 1024.0)
     wr = max(0.0, (cur.write_bytes - _last_disk.write_bytes) / dt / 1024.0)
     _last_disk, _last_disk_t = cur, now
-    return {"DR": _smooth("DR", rd), "DW": _smooth("DW", wr), "DD": usage_pct}
+    return {"DR": _smooth("DR", rd), "DW": _smooth("DW", wr), "DV": dv}
 
 
 _last_net = None
@@ -277,15 +302,18 @@ def collect_net() -> dict:
     now = time.monotonic()
     cur = psutil.net_io_counters()
     if cur is None:
-        return {"NI": 0, "NO": 0}
+        return {"NI": 0, "NO": 0, "TI": 0, "TO": 0}
+    # totali di sessione (dal boot) in MB
+    ti = int(cur.bytes_recv // (1024 * 1024))
+    to = int(cur.bytes_sent // (1024 * 1024))
     if _last_net is None or _last_net_t is None:
         _last_net, _last_net_t = cur, now
-        return {"NI": 0, "NO": 0}
+        return {"NI": 0, "NO": 0, "TI": ti, "TO": to}
     dt = max(now - _last_net_t, 0.001)
     ni = max(0.0, (cur.bytes_recv - _last_net.bytes_recv) / dt / 1024.0)
     no = max(0.0, (cur.bytes_sent - _last_net.bytes_sent) / dt / 1024.0)
     _last_net, _last_net_t = cur, now
-    return {"NI": _smooth("NI", ni), "NO": _smooth("NO", no)}
+    return {"NI": _smooth("NI", ni), "NO": _smooth("NO", no), "TI": ti, "TO": to}
 
 
 def collect_battery() -> dict:
@@ -308,9 +336,9 @@ def collect_battery() -> dict:
 
 
 # -- frame builder ----------------------------------------------------------
-TAG_ORDER = ["CU","CT","CF","RU","RT","RR",
+TAG_ORDER = ["CU","CT","CF","PC","RU","RT","RR",
              "GU","GT","GV","GA",
-             "DR","DW","DD","NI","NO",
+             "DR","DW","DV","NI","NO","TI","TO",
              "BP","BR","BC"]
 
 def build_frame() -> str:
@@ -336,8 +364,9 @@ def run(port: Optional[str], rate_hz: float, dry_run: bool) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _sig)
 
-    # priming cpu_percent
+    # priming cpu_percent (aggregato + per-core: contatori indipendenti)
     psutil.cpu_percent(interval=0.1)
+    psutil.cpu_percent(interval=None, percpu=True)
 
     # diagnostica sorgenti
     ct_status = "ON" if (_coretemp and _coretemp.read()) else "off"
